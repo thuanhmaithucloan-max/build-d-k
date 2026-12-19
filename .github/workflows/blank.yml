@@ -1,20 +1,19 @@
 # =====================================================================
 #  Alpine Linux ISO cho Hyper-V Generation 2  -  1 FILE WORKFLOW DUY NHẤT
 #  Đặt file này tại:  .github/workflows/build-iso.yml
-#  Không cần file nào khác: Dockerfile, build.sh, profile mkimage, overlay
-#  (coreflow, glibc-run, stripe-disks, zram...) và New-AlpineVM.ps1
-#  đều được sinh ra ngay trong workflow.
-#
-#  Tự động tạo GitHub Release (kèm ISO + SHA256SUMS + New-AlpineVM.ps1)
-#  sau MỖI lần build thành công.
 #  Cần bật: Settings > Actions > General > Workflow permissions > Read and write
 #
-#  Bản sửa so với bản trước:
-#   - Bỏ package "cgroups" (không tồn tại; service cgroups nằm trong openrc)
-#   - Bỏ "libc6-compat" (trùng file với gcompat) -> chỉ dùng gcompat
-#   - Loại "network-extras" (kéo vlan, xung đột ifupdown-ng)
-#   - Thêm busybox-openrc (cung cấp service crond, syslog)
-#   - build.sh tự kiểm tra package: cái nào không có trong repo thì bỏ qua + cảnh báo
+#  Đăng nhập mặc định: root / root  (ssh root@<ip>)
+#
+#  Tối ưu so với bản trước:
+#   BUILD  - cache layer Docker (buildx + GHA cache): build lại chỉ ~vài phút
+#          - kiểm tra package bằng 1 lệnh apk thay vì 1 lệnh/package
+#          - git clone nông (--depth=1 --single-branch --no-tags)
+#          - huỷ run cũ khi có run mới, bỏ upload-artifact thừa (đã có Release)
+#   BOOT   - OpenRC chạy song song (rc_parallel), cmdline quiet, bỏ chronyd
+#          - nạp sẵn hv_utils/hv_balloon (đồng bộ giờ + Dynamic Memory)
+#          - tắt watchdog, THP madvise, zram swap zstd
+#   VM     - New-AlpineVM.ps1: Dynamic Memory, COM1 pipe, mặc định gọn nhẹ
 # =====================================================================
 name: Build Alpine Hyper-V Gen2 ISO
 
@@ -33,17 +32,21 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-iso-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   ALPINE_VERSION: ${{ inputs.alpine_version || '3.23' }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - name: Sinh toàn bộ file build (Dockerfile, mkimage profile, overlay, PowerShell)
+      - name: Sinh toàn bộ file build
         run: |
           set -eu
           mkdir -p hv/aports out
@@ -58,16 +61,15 @@ jobs:
                 alpine-sdk alpine-conf apk-tools busybox fakeroot sudo git \
                 xorriso squashfs-tools mtools dosfstools grub-efi syslinux
 
-          # mkimage phải chạy bằng user thường thuộc group abuild
           RUN adduser -D build -G abuild \
            && echo "build ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/build
 
           USER build
           WORKDIR /home/build
 
-          # Khoá ký APKINDEX cho ISO
           RUN abuild-keygen -i -a -n
 
+          # COPY đặt SAU các layer nặng => đổi script không làm mất cache
           COPY --chown=build:abuild aports/   /home/build/src-aports/
           COPY --chown=build:abuild build.sh  /home/build/build.sh
 
@@ -76,21 +78,19 @@ jobs:
 
           cat > hv/build.sh <<'__BUILD_SH__'
           #!/bin/sh
-          # Chạy BÊN TRONG container: clone aports, nhét profile "hyperv", chạy mkimage.
           set -eu
 
           V="${ALPINE_VERSION:-3.23}"
           OUT="${OUT_DIR:-/out}"
 
           if [ "$V" = "edge" ]; then
-            BRANCH="master";    REPO_PATH="edge"
+            BRANCH="master";      REPO_PATH="edge"
           else
             BRANCH="${V}-stable"; REPO_PATH="v${V}"
           fi
           MIRROR="https://dl-cdn.alpinelinux.org/alpine/${REPO_PATH}"
 
           echo ">>> Alpine ${V} (aports branch: ${BRANCH})"
-          # GitLab của Alpine hay chặn IP của GitHub Actions (HTTP 418) -> ưu tiên mirror GitHub
           cloned=0
           for url in \
               https://github.com/alpinelinux/aports.git \
@@ -99,31 +99,36 @@ jobs:
             for try in 1 2 3; do
               echo ">>> git clone ($try/3): $url"
               rm -rf /home/build/aports
-              if git clone --depth=1 -b "$BRANCH" "$url" /home/build/aports; then cloned=1; break 2; fi
-              sleep $((try * 5))
+              if git clone -q --depth=1 --single-branch --no-tags -b "$BRANCH" "$url" /home/build/aports; then
+                cloned=1; break 2
+              fi
+              sleep $((try * 3))
             done
           done
-          [ "$cloned" = 1 ] || { echo "!!! Không clone được aports từ mọi nguồn"; exit 1; }
+          [ "$cloned" = 1 ] || { echo "!!! Không clone được aports"; exit 1; }
 
           cd /home/build/aports/scripts
           cp /home/build/src-aports/* .
           chmod +x genapkovl-hyperv.sh
 
-          # ---- Kiểm tra package: bỏ cái nào không có trong repo (tránh chết build) ----
-          echo ">>> Kiểm tra danh sách package trong repo ${MIRROR}"
+          # ---- Kiểm tra package: 1 lệnh apk cho tất cả ----
           printf '%s\n%s\n' "${MIRROR}/main" "${MIRROR}/community" | sudo tee /etc/apk/repositories >/dev/null
-          sudo apk update >/dev/null
+          sudo apk update -q
+          sed '/^[[:space:]]*#/d;/^[[:space:]]*$/d;s/[[:space:]]*#.*$//' hyperv-packages.txt > wanted.txt
+          # shellcheck disable=SC2046
+          apk search -q -e $(cat wanted.txt) 2>/dev/null \
+            | sed -E 's/-[0-9][^-]*-r[0-9]+$//' | sort -u > found.txt
           : > hyperv-packages.checked
-          sed '/^[[:space:]]*#/d;/^[[:space:]]*$/d;s/[[:space:]]*#.*$//' hyperv-packages.txt | while read -r p; do
+          while read -r p; do
             [ -n "$p" ] || continue
-            if apk search -q -e "$p" | grep -q .; then
+            if grep -qxF "$p" found.txt; then
               echo "$p" >> hyperv-packages.checked
             else
               echo "!!! CẢNH BÁO: package '$p' không có trong repo -> bỏ qua"
             fi
-          done
+          done < wanted.txt
           mv hyperv-packages.checked hyperv-packages.txt
-          echo ">>> Package sẽ cài thêm:"; tr '\n' ' ' < hyperv-packages.txt; echo
+          echo ">>> Package cài thêm:"; tr '\n' ' ' < hyperv-packages.txt; echo
 
           mkdir -p "$OUT"
           sh mkimage.sh \
@@ -142,80 +147,70 @@ jobs:
 
           cat > hv/aports/mkimg.hyperv.sh <<'__MKIMG_PROFILE__'
           #!/bin/sh
-          # Profile mkimage: "hyperv"  (kế thừa profile_virt => kernel linux-virt có sẵn driver Hyper-V)
-          # ISO boot UEFI (grub-efi) => dùng được cho Hyper-V Generation 2.
-
           profile_hyperv() {
               profile_virt
 
               profile_abbrev="hyperv"
               title="Alpine Hyper-V Gen2"
-              desc="Alpine cho Hyper-V Gen2: musl + glibc compat, tối ưu đa nhân"
+              desc="Alpine cho Hyper-V Gen2: musl + glibc compat, boot nhanh"
               arch="x86_64"
               kernel_flavors="virt"
-              kernel_cmdline="console=tty0 console=ttyS0,115200 transparent_hugepage=madvise"
+              # quiet/loglevel=3: bớt in log => boot nhanh hơn (nhất là qua COM 115200)
+              kernel_cmdline="console=tty0 console=ttyS0,115200 quiet loglevel=3 nowatchdog transparent_hugepage=madvise"
               hostname="alpine-hv"
 
               local _pk
               _pk="$(sed '/^[[:space:]]*#/d;/^[[:space:]]*$/d;s/[[:space:]]*#.*$//' /home/build/aports/scripts/hyperv-packages.txt | tr '\n' ' ')"
               apks="$apks $_pk"
-
-              # network-extras kéo gói "vlan" (xung đột với ifupdown-ng) -> loại bỏ
               apks="$(echo " $apks " | sed 's/ network-extras / /g')"
 
-              # mkimage tự tìm file này trong thư mục scripts (phải là tên tương đối)
               apkovl="genapkovl-hyperv.sh"
           }
           __MKIMG_PROFILE__
 
           cat > hv/aports/hyperv-packages.txt <<'__PACKAGES__'
-          # Mỗi dòng 1 package. Package không có trong repo sẽ tự bị bỏ qua (kèm cảnh báo trong log).
+          # Mỗi dòng 1 package. Package không có trong repo sẽ tự bị bỏ qua.
 
-          # --- Hyper-V guest services (KVP, VSS, file copy) ---
+          # --- Hyper-V guest services ---
           hvtools
-
-          # --- Service OpenRC của busybox (crond, syslog) ---
           busybox-openrc
 
           # --- Tương thích glibc trên musl ---
-          gcompat          # shim glibc ABI: chạy được nhiều binary build cho glibc
+          gcompat
           libstdc++
           libgcc
-          debootstrap      # dùng bởi glibc-run: tạo chroot Debian (glibc thật 100%)
+          debootstrap
 
-          # --- Container (chạy image glibc bất kỳ: debian, ubuntu, fedora...) ---
-          # (service "cgroups" nằm sẵn trong openrc, không cần package riêng)
+          # --- Container ---
           podman
           fuse-overlayfs
           iptables
 
           # --- Đa nhân / hiệu năng ---
-          irqbalance       # rải IRQ/vmbus channel ra các vCPU
-          util-linux-misc  # taskset, chrt, ionice, unshare
+          irqbalance
+          util-linux-misc
           numactl
-          parallel         # GNU parallel
+          parallel
           htop
           sysstat
 
-          # --- RAM nén + gộp ổ cứng ---
-          zram-init        # swap nén trong RAM (zstd)
-          mdadm            # RAID0 gộp nhiều ổ cho I/O song song
+          # --- RAM nén + gộp ổ ---
+          zram-init
+          mdadm
 
-          # --- Tiện ích chung ---
+          # --- Tiện ích ---
           bash
           curl
           nano
           openssh
-          chrony
           e2fsprogs
           dosfstools
           efibootmgr
+          fastfetch
           __PACKAGES__
 
           cat > hv/aports/genapkovl-hyperv.sh <<'__GENAPKOVL__'
           #!/bin/sh -e
-          # Sinh apkovl (cấu hình sẵn) nhúng vào ISO.
-
           HOSTNAME="$1"
           [ -n "$HOSTNAME" ] || { echo "usage: $0 hostname"; exit 1; }
 
@@ -253,12 +248,21 @@ jobs:
           makefile root:root 0644 "$tmp"/etc/motd <<'EOF'
           Alpine Hyper-V Gen2 (musl + glibc compat, chia task CPU/RAM/ổ cứng)
 
+            ssh           root / root          (ssh root@<ip>)
             coreflow      chia job ra core + RAM + ổ cứng   (coreflow -h)
             glibc-run     chạy lệnh trong Debian chroot (glibc thật)
             stripe-disks  gộp nhiều ổ thành RAID0 để I/O song song
             podman        chạy image glibc bất kỳ
             setup-alpine  cài ra đĩa (VHDX) để dùng lâu dài
 
+          EOF
+
+          # ---------- OpenRC chạy song song => boot nhanh ----------
+          makefile root:root 0644 "$tmp"/etc/rc.conf <<'EOF'
+          rc_parallel="YES"
+          rc_interactive="NO"
+          rc_shell=/bin/sh
+          unicode="YES"
           EOF
 
           # ---------- packages ----------
@@ -268,9 +272,23 @@ jobs:
           alpine-base $(echo $PKGS | tr ' ' '\n')
           EOF
 
-          # ---------- sysctl: CPU + RAM + mạng ----------
+          # ---------- repo apk: ISO + mirror mạng (apk add / apk update chạy được ngay) ----------
+          AV="${ALPINE_VERSION:-3.23}"
+          if [ "$AV" = "edge" ]; then RP="edge"; else RP="v$AV"; fi
+          makefile root:root 0644 "$tmp"/etc/apk/repositories <<EOF
+          /media/cdrom/apks
+          https://dl-cdn.alpinelinux.org/alpine/$RP/main
+          https://dl-cdn.alpinelinux.org/alpine/$RP/community
+          EOF
+
+          # DNS dự phòng nếu DHCP không cấp
+          makefile root:root 0644 "$tmp"/etc/resolv.conf <<'EOF'
+          nameserver 1.1.1.1
+          nameserver 8.8.8.8
+          EOF
+
+          # ---------- sysctl ----------
           makefile root:root 0644 "$tmp"/etc/sysctl.d/90-hyperv-perf.conf <<'EOF'
-          # RAM: dùng zram làm swap nén => swappiness cao + không đọc trước swap
           vm.swappiness = 100
           vm.page-cluster = 0
           vm.overcommit_memory = 1
@@ -278,11 +296,9 @@ jobs:
           vm.dirty_ratio = 20
           vm.dirty_background_ratio = 5
           vm.vfs_cache_pressure = 50
-          # CPU / NUMA
           kernel.numa_balancing = 1
           kernel.sched_autogroup_enabled = 1
           kernel.pid_max = 4194304
-          # File / mạng
           fs.file-max = 2097152
           fs.inotify.max_user_watches = 524288
           net.core.somaxconn = 8192
@@ -293,12 +309,15 @@ jobs:
           net.ipv4.ip_local_port_range = 10240 65535
           EOF
 
+          # hv_utils: đồng bộ giờ/shutdown/heartbeat; hv_balloon: Dynamic Memory
           makefile root:root 0644 "$tmp"/etc/modules <<'EOF'
+          hv_utils
+          hv_balloon
           tcp_bbr
           sch_fq
           EOF
 
-          # ---------- RAM: zram swap nén (= 1/2 RAM, zstd) ----------
+          # ---------- zram swap (1/2 RAM, zstd) ----------
           makefile root:root 0644 "$tmp"/etc/conf.d/zram-init <<'EOF'
           load_on_start=yes
           unload_on_stop=yes
@@ -308,11 +327,26 @@ jobs:
           size0=$(awk '/MemTotal/ {print int($2/2048)}' /proc/meminfo)
           EOF
 
-          # ---------- Ổ cứng: tối ưu I/O khi boot (service "local") ----------
+          # ---------- root / ssh: mật khẩu root = root ----------
+          makefile root:root 0755 "$tmp"/etc/local.d/05-root-ssh.start <<'EOF'
+          #!/bin/sh
+          echo "root:root" | chpasswd 2>/dev/null
+          cfg=/etc/ssh/sshd_config
+          if [ -f "$cfg" ]; then
+            sed -i -e 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' \
+                   -e 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' "$cfg"
+            grep -q '^PermitRootLogin' "$cfg" || echo 'PermitRootLogin yes' >> "$cfg"
+            grep -q '^PasswordAuthentication' "$cfg" || echo 'PasswordAuthentication yes' >> "$cfg"
+            # đăng nhập ssh nhanh hơn: không tra DNS ngược
+            grep -q '^UseDNS' "$cfg" || echo 'UseDNS no' >> "$cfg"
+          fi
+          rc-service sshd restart >/dev/null 2>&1 || rc-service sshd start >/dev/null 2>&1
+          exit 0
+          EOF
+
+          # ---------- tối ưu I/O đĩa ----------
           makefile root:root 0755 "$tmp"/etc/local.d/10-io-tune.start <<'EOF'
           #!/bin/sh
-          # Đĩa ảo Hyper-V (blk-mq): bỏ scheduler thừa, read-ahead lớn,
-          # hoàn tất I/O trên đúng CPU đã gửi => nhiều vCPU không tranh nhau.
           for q in /sys/block/sd*/queue /sys/block/nvme*n*/queue /sys/block/vd*/queue /sys/block/md*/queue; do
             [ -d "$q" ] || continue
             echo none > "$q/scheduler"      2>/dev/null
@@ -323,7 +357,7 @@ jobs:
           exit 0
           EOF
 
-          # ---------- stripe-disks: gộp nhiều ổ thành RAID0 ----------
+          # ---------- stripe-disks ----------
           makefile root:root 0755 "$tmp"/usr/local/bin/stripe-disks <<'EOF'
           #!/bin/sh
           # stripe-disks /dev/sdb /dev/sdc [/dev/sdd ...]   -> /dev/md0 (RAID0) mount tại /data
@@ -339,11 +373,10 @@ jobs:
           echo ">>> $MD đã mount tại $MNT ($# ổ chạy song song)"
           EOF
 
-          # ---------- glibc-run: chroot Debian (glibc thật) ----------
+          # ---------- glibc-run ----------
           makefile root:root 0755 "$tmp"/usr/local/bin/glibc-run <<'EOF'
           #!/bin/sh
           # glibc-run [lệnh...]   (không có lệnh => mở bash)
-          # Tạo (lần đầu) Debian chroot ở $GLIBC_ROOT rồi chạy lệnh trong đó.
           set -eu
           ROOT="${GLIBC_ROOT:-/opt/glibc-root}"
           SUITE="${GLIBC_SUITE:-stable}"
@@ -372,7 +405,7 @@ jobs:
           ' _ "$ROOT" "$@"
           EOF
 
-          # ---------- coreflow: chia task theo CPU + RAM + ổ cứng ----------
+          # ---------- coreflow ----------
           makefile root:root 0755 "$tmp"/usr/local/bin/coreflow <<'EOF'
           #!/bin/sh
           # coreflow - chia task ra CPU core, RAM và ổ cứng.
@@ -383,21 +416,15 @@ jobs:
           coreflow [-j N] [-p] [-m] [-r] [-d dir1,dir2,...] -- ./prog args...  (nhân 1 chương trình ra N tiến trình)
 
             -j N      số worker (mặc định = số core: nproc)
-            -p        CPU: ghim job i vào core (i mod N) + gắn RAM đúng NUMA node của core đó
-                      (không có -p: pool động, kernel tự cân bằng - tốt khi job lệch tải)
-            -m        RAM: rải bộ nhớ đều mọi NUMA node (numactl --interleave=all), dùng khi không -p
-            -r        RAM: mỗi core 1 thư mục tmpfs riêng ($RAM_DIR, trong /dev/shm), tự xoá khi xong
+            -p        CPU: ghim job i vào core (i mod N) + gắn RAM đúng NUMA node
+            -m        RAM: rải bộ nhớ đều mọi NUMA node (numactl --interleave=all)
+            -r        RAM: mỗi core 1 thư mục tmpfs riêng ($RAM_DIR), tự xoá khi xong
             -d DIRS   Ổ cứng: job i dùng thư mục DIRS[i mod số_thư_mục] ($DISK_DIR)
-                      -> trỏ mỗi thư mục vào 1 ổ/mount khác nhau để I/O chạy song song
 
           Mỗi job nhận biến môi trường: JOB_ID  CORE_ID  CORE_COUNT  DISK_DIR  RAM_DIR
-          Ví dụ:
-            coreflow -p -r -d /mnt/d1,/mnt/d2 -f jobs.txt
-            coreflow -j 16 -p -- ./worker --shard-from-env
           U
           exit 1; }
 
-          # Thiết lập tài nguyên cho job id => biến $pre (tiền tố lệnh) + export env
           setup() {
             id=$1
             core=$((id % CF_JOBS))
@@ -424,7 +451,6 @@ jobs:
             export JOB_ID="$id" CORE_ID="$core" CORE_COUNT="$CF_JOBS" DISK_DIR RAM_DIR
           }
 
-          # Chế độ nội bộ: chạy 1 job "id:lệnh"
           if [ "${1:-}" = "__job" ]; then
             spec=$2; id=${spec%%:*}; cmd=${spec#*:}
             setup "$id"
@@ -457,7 +483,6 @@ jobs:
           export CF_JOBS="$JOBS" CF_PIN="$PIN" CF_DIRS="$DIRS" CF_RAM="$RAM" CF_NUMA="$NUMA" CF_RAMBASE="$RAMBASE"
           trap 'rm -rf "$RAMBASE" "$tmp"' EXIT
 
-          # ---- Chế độ shard: nhân 1 chương trình ra N tiến trình ----
           if [ $# -gt 0 ]; then
             pids=""; i=0
             while [ "$i" -lt "$JOBS" ]; do
@@ -469,17 +494,14 @@ jobs:
             exit "$rc"
           fi
 
-          # ---- Chế độ job list ----
           [ "$FILE" = "-" ] && set -- || set -- "$FILE"
 
           if [ "$PIN" = 0 ]; then
-            # pool động: N worker, ai rảnh nhận job kế tiếp
             awk '{ id = NR - 1; print id ":" $0 }' "$@" \
               | tr '\n' '\0' | xargs -0 -n1 -P "$JOBS" "$SELF" __job
             exit $?
           fi
 
-          # ghim cứng: mỗi core 1 hàng đợi riêng, job chạy lần lượt trên core đó
           tmp="$(mktemp -d)"
           awk -v n="$JOBS" -v d="$tmp" '{ id = NR - 1; print id ":" $0 > (d "/q" (id % n)) }' "$@"
           pids=""; c=0
@@ -496,10 +518,11 @@ jobs:
           EOF
 
           # ---------- services (OpenRC) ----------
+          # Bỏ chronyd: Hyper-V đã đồng bộ giờ qua hv_utils => đỡ tốn RAM/thời gian boot
           for s in devfs dmesg mdev hwdrivers modloop; do rc_add "$s" sysinit; done
           for s in modules sysctl hostname bootmisc hwclock syslog networking zram-init; do rc_add "$s" boot; done
           for s in mount-ro killprocs savecache; do rc_add "$s" shutdown; done
-          for s in hv_kvp_daemon hv_vss_daemon hv_fcopy_daemon irqbalance chronyd cgroups sshd crond local; do
+          for s in hv_kvp_daemon hv_vss_daemon hv_fcopy_daemon irqbalance cgroups sshd crond local; do
               rc_add "$s" default
           done
 
@@ -510,20 +533,23 @@ jobs:
           #Requires -RunAsAdministrator
           <#
           .SYNOPSIS
-            Tạo VM Hyper-V Generation 2 boot từ ISO Alpine, tối ưu CPU + RAM + nhiều ổ đĩa song song.
+            Tạo VM Hyper-V Gen2 boot từ ISO Alpine: Dynamic Memory, COM1 pipe, gọn nhẹ.
           .EXAMPLE
-            .\New-AlpineVM.ps1 -IsoPath C:\iso\alpine-hyperv.iso -Cpu 16 -MemoryGB 16 -DataDisks 4
+            .\New-AlpineVM.ps1 -IsoPath D:\arch\alpine-hyperv.iso
+            .\New-AlpineVM.ps1 -IsoPath .\a.iso -Cpu 8 -MaxMemoryGB 16 -DataDisks 2
           #>
           param(
-            [string]$Name       = "alpine-hv",
+            [string]$Name        = "alpine-hv",
             [Parameter(Mandatory)][string]$IsoPath,
-            [int]   $Cpu        = (Get-CimInstance Win32_Processor | Measure-Object NumberOfLogicalProcessors -Sum).Sum,
-            [int]   $MemoryGB   = 8,
-            [int]   $DiskGB     = 64,
-            [int]   $DataDisks  = 2,     # số ổ dữ liệu thêm (để dùng stripe-disks / coreflow -d)
-            [int]   $DataDiskGB = 32,
-            [string]$Switch     = "Default Switch",
-            [string]$VmPath     = "C:\Hyper-V"
+            [int]   $Cpu         = 2,
+            [int]   $StartupMB   = 1024,   # live ISO nằm trong RAM: >= 1024 cho an toàn
+            [int]   $MinMB       = 512,
+            [int]   $MaxMemoryGB = 2,
+            [int]   $DiskGB      = 10,
+            [int]   $DataDisks   = 0,
+            [int]   $DataDiskGB  = 32,
+            [string]$Switch      = "Default Switch",
+            [string]$VmPath      = "C:\Hyper-V"
           )
 
           $ErrorActionPreference = "Stop"
@@ -531,23 +557,23 @@ jobs:
           $vhd   = Join-Path $vmDir "$Name.vhdx"
 
           New-VM -Name $Name -Generation 2 `
-                 -MemoryStartupBytes ($MemoryGB * 1GB) `
+                 -MemoryStartupBytes ($StartupMB * 1MB) `
                  -NewVHDPath $vhd -NewVHDSizeBytes ($DiskGB * 1GB) `
                  -SwitchName $Switch -Path $VmPath | Out-Null
 
-          # RAM tĩnh + không checkpoint => ít jitter
-          Set-VM -Name $Name -StaticMemory -AutomaticCheckpointsEnabled $false -CheckpointType Disabled
+          Set-VM -Name $Name -AutomaticCheckpointsEnabled $false -CheckpointType Disabled
+          Set-VMMemory -VMName $Name -DynamicMemoryEnabled $true `
+                       -StartupBytes ($StartupMB * 1MB) -MinimumBytes ($MinMB * 1MB) `
+                       -MaximumBytes ($MaxMemoryGB * 1GB)
 
-          # CPU: không vượt số logical processor của host.
-          # HwThreadCountPerCore 0 = thừa hưởng SMT của host (guest thấy đúng topology)
-          Set-VMProcessor -VMName $Name -Count $Cpu -HwThreadCountPerCore 0 `
-                          -ExposeVirtualizationExtensions $true
+          Set-VMProcessor -VMName $Name -Count $Cpu -HwThreadCountPerCore 0
 
           # Gen2 = UEFI. ISO Alpine không ký bằng khoá Microsoft => tắt Secure Boot
           Set-VMFirmware -VMName $Name -EnableSecureBoot Off
 
-          # Ổ cứng song song: mỗi SCSI controller có kênh VMBus riêng (tối đa 4 controller).
-          # Rải các ổ dữ liệu đều lên các controller để I/O không nghẽn ở một kênh.
+          # Console qua COM1 (đọc/ghi bằng named pipe, không cần vmconnect)
+          Set-VMComPort -VMName $Name -Number 1 -Path "\\.\pipe\$Name"
+
           if ($DataDisks -gt 0) {
             $ctrlCount = [Math]::Min(4, $DataDisks + 1)
             for ($c = 1; $c -lt $ctrlCount; $c++) { Add-VMScsiController -VMName $Name | Out-Null }
@@ -559,26 +585,28 @@ jobs:
             }
           }
 
-          # Gắn ISO và boot từ DVD
           Add-VMDvdDrive -VMName $Name -Path $IsoPath
-          $dvd = Get-VMDvdDrive -VMName $Name
-          Set-VMFirmware -VMName $Name -FirstBootDevice $dvd
-
-          # Guest services (copy file host->guest qua hv_fcopy_daemon)
+          Set-VMFirmware -VMName $Name -FirstBootDevice (Get-VMDvdDrive -VMName $Name)
           Enable-VMIntegrationService -VMName $Name -Name "Guest Service Interface"
 
-          Write-Host "Đã tạo VM '$Name': $Cpu vCPU, $MemoryGB GB RAM, $DataDisks ổ dữ liệu."
-          Write-Host "Chạy: Start-VM $Name"
-          Write-Host "Trong VM: root (không mật khẩu) -> 'stripe-disks /dev/sdb /dev/sdc' gộp ổ, rồi 'coreflow -p -r -d /data/a,/data/b -f jobs.txt'"
+          Write-Host "Đã tạo VM '$Name': $Cpu vCPU, RAM $MinMB MB -> $MaxMemoryGB GB (dynamic)."
+          Write-Host "Chạy:  Start-VM $Name"
+          Write-Host "SSH :  ssh root@$Name.mshome.net   (mật khẩu: root)"
           __POWERSHELL__
 
           chmod +x hv/build.sh hv/aports/genapkovl-hyperv.sh
 
-      - name: Build builder image
-        run: |
-          docker build \
-            --build-arg ALPINE_VERSION="$ALPINE_VERSION" \
-            -t alpine-hv-builder hv
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build builder image (có cache)
+        uses: docker/build-push-action@v6
+        with:
+          context: hv
+          load: true
+          tags: alpine-hv-builder
+          build-args: ALPINE_VERSION=${{ env.ALPINE_VERSION }}
+          cache-from: type=gha,scope=alpine-${{ env.ALPINE_VERSION }}
+          cache-to: type=gha,mode=max,scope=alpine-${{ env.ALPINE_VERSION }}
 
       - name: Build ISO
         run: |
@@ -589,13 +617,6 @@ jobs:
             alpine-hv-builder
           cp hv/New-AlpineVM.ps1 out/
           ls -lh out
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: alpine-hyperv-gen2-iso
-          path: out/*
-          if-no-files-found: error
 
       - name: Tạo tên release
         id: rel
@@ -617,9 +638,11 @@ jobs:
           body: |
             ISO Alpine ${{ env.ALPINE_VERSION }} cho **Hyper-V Generation 2** (UEFI, tắt Secure Boot).
 
+            - Đăng nhập: `root` / `root` (ssh bật sẵn)
             - musl + gcompat + `glibc-run` (Debian chroot) + podman
-            - `coreflow`: chia job theo CPU core + RAM (NUMA/tmpfs/zram) + ổ cứng
+            - `coreflow`: chia job theo CPU core + RAM + ổ cứng
             - `stripe-disks`: RAID0 nhiều ổ cho I/O song song
+            - Boot nhanh: OpenRC song song, hv_utils + hv_balloon (Dynamic Memory)
 
             SHA256: `${{ steps.rel.outputs.sha }}`
-            Tạo VM: `.\New-AlpineVM.ps1 -IsoPath .\<file>.iso -Cpu 16 -MemoryGB 16 -DataDisks 2`
+            Tạo VM: `.\New-AlpineVM.ps1 -IsoPath .\<file>.iso`
