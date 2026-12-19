@@ -90,7 +90,20 @@ jobs:
           MIRROR="https://dl-cdn.alpinelinux.org/alpine/${REPO_PATH}"
 
           echo ">>> Alpine ${V} (aports branch: ${BRANCH})"
-          git clone --depth=1 -b "$BRANCH" https://gitlab.alpinelinux.org/alpine/aports.git /home/build/aports
+          # GitLab của Alpine hay chặn IP của GitHub Actions (HTTP 418) -> ưu tiên mirror GitHub
+          cloned=0
+          for url in \
+              https://github.com/alpinelinux/aports.git \
+              https://gitlab.alpinelinux.org/alpine/aports.git \
+              https://git.alpinelinux.org/aports ; do
+            for try in 1 2 3; do
+              echo ">>> git clone ($try/3): $url"
+              rm -rf /home/build/aports
+              if git clone --depth=1 -b "$BRANCH" "$url" /home/build/aports; then cloned=1; break 2; fi
+              sleep $((try * 5))
+            done
+          done
+          [ "$cloned" = 1 ] || { echo "!!! Không clone được aports từ mọi nguồn"; exit 1; }
 
           cd /home/build/aports/scripts
           cp /home/build/src-aports/* .
