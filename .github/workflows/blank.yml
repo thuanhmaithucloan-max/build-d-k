@@ -150,7 +150,8 @@ jobs:
               # network-extras kéo gói "vlan" (xung đột với ifupdown-ng) -> loại bỏ
               apks="$(echo " $apks " | sed 's/ network-extras / /g')"
 
-              apkovl="/home/build/aports/scripts/genapkovl-hyperv.sh"
+              # mkimage tự tìm file này trong thư mục scripts (phải là tên tương đối)
+              apkovl="genapkovl-hyperv.sh"
           }
           __MKIMG_PROFILE__
 
