@@ -8,6 +8,13 @@
 #  Tự động tạo GitHub Release (kèm ISO + SHA256SUMS + New-AlpineVM.ps1)
 #  sau MỖI lần build thành công.
 #  Cần bật: Settings > Actions > General > Workflow permissions > Read and write
+#
+#  Bản sửa so với bản trước:
+#   - Bỏ package "cgroups" (không tồn tại; service cgroups nằm trong openrc)
+#   - Bỏ "libc6-compat" (trùng file với gcompat) -> chỉ dùng gcompat
+#   - Loại "network-extras" (kéo vlan, xung đột ifupdown-ng)
+#   - Thêm busybox-openrc (cung cấp service crond, syslog)
+#   - build.sh tự kiểm tra package: cái nào không có trong repo thì bỏ qua + cảnh báo
 # =====================================================================
 name: Build Alpine Hyper-V Gen2 ISO
 
@@ -89,6 +96,22 @@ jobs:
           cp /home/build/src-aports/* .
           chmod +x genapkovl-hyperv.sh
 
+          # ---- Kiểm tra package: bỏ cái nào không có trong repo (tránh chết build) ----
+          echo ">>> Kiểm tra danh sách package trong repo ${MIRROR}"
+          printf '%s\n%s\n' "${MIRROR}/main" "${MIRROR}/community" | sudo tee /etc/apk/repositories >/dev/null
+          sudo apk update >/dev/null
+          : > hyperv-packages.checked
+          sed '/^[[:space:]]*#/d;/^[[:space:]]*$/d;s/[[:space:]]*#.*$//' hyperv-packages.txt | while read -r p; do
+            [ -n "$p" ] || continue
+            if apk search -q -e "$p" | grep -q .; then
+              echo "$p" >> hyperv-packages.checked
+            else
+              echo "!!! CẢNH BÁO: package '$p' không có trong repo -> bỏ qua"
+            fi
+          done
+          mv hyperv-packages.checked hyperv-packages.txt
+          echo ">>> Package sẽ cài thêm:"; tr '\n' ' ' < hyperv-packages.txt; echo
+
           mkdir -p "$OUT"
           sh mkimage.sh \
             --tag "$V" \
@@ -124,27 +147,32 @@ jobs:
               _pk="$(sed '/^[[:space:]]*#/d;/^[[:space:]]*$/d;s/[[:space:]]*#.*$//' /home/build/aports/scripts/hyperv-packages.txt | tr '\n' ' ')"
               apks="$apks $_pk"
 
+              # network-extras kéo gói "vlan" (xung đột với ifupdown-ng) -> loại bỏ
+              apks="$(echo " $apks " | sed 's/ network-extras / /g')"
+
               apkovl="/home/build/aports/scripts/genapkovl-hyperv.sh"
           }
           __MKIMG_PROFILE__
 
           cat > hv/aports/hyperv-packages.txt <<'__PACKAGES__'
-          # Mỗi dòng 1 package. Nếu build lỗi "package not found" -> kiểm tra: apk search <tên>
+          # Mỗi dòng 1 package. Package không có trong repo sẽ tự bị bỏ qua (kèm cảnh báo trong log).
 
           # --- Hyper-V guest services (KVP, VSS, file copy) ---
           hvtools
 
+          # --- Service OpenRC của busybox (crond, syslog) ---
+          busybox-openrc
+
           # --- Tương thích glibc trên musl ---
           gcompat          # shim glibc ABI: chạy được nhiều binary build cho glibc
-          libc6-compat     # symbol glibc phụ trợ
           libstdc++
           libgcc
           debootstrap      # dùng bởi glibc-run: tạo chroot Debian (glibc thật 100%)
 
           # --- Container (chạy image glibc bất kỳ: debian, ubuntu, fedora...) ---
+          # (service "cgroups" nằm sẵn trong openrc, không cần package riêng)
           podman
           fuse-overlayfs
-          cgroups
           iptables
 
           # --- Đa nhân / hiệu năng ---
@@ -575,7 +603,7 @@ jobs:
           body: |
             ISO Alpine ${{ env.ALPINE_VERSION }} cho **Hyper-V Generation 2** (UEFI, tắt Secure Boot).
 
-            - musl + gcompat/libc6-compat + `glibc-run` (Debian chroot) + podman
+            - musl + gcompat + `glibc-run` (Debian chroot) + podman
             - `coreflow`: chia job theo CPU core + RAM (NUMA/tmpfs/zram) + ổ cứng
             - `stripe-disks`: RAID0 nhiều ổ cho I/O song song
 
